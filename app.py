@@ -141,12 +141,12 @@ def is_valid_email_simple(addr: str) -> bool:
 
 
 # -------------------------------------------------------------------
-# Script remoto: lê mail.log incrementalmente e imprime e-mails
+# Script remoto: lê mail.log (e arquivos rotacionados) e imprime e-mails
 # -------------------------------------------------------------------
 MAIL_LOG_SCRIPT = r"""#!/usr/bin/env python3
 import os, re, sys, json
 
-LOG = "/var/log/mail.log"
+LOG_FILES = ["/var/log/mail.log", "/var/log/mail.log.1"]
 STATE_FILE = "/tmp/mail_log_invalids.state"
 
 STATUS_RE = re.compile(r"status=(?:bounced|deferred)", re.IGNORECASE)
@@ -170,14 +170,17 @@ def load_state():
     try:
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return int(data.get("offset") or 0)
+        if not isinstance(data, dict):
+            return {}
+        files = data.get("files")
+        return files if isinstance(files, dict) else {}
     except Exception:
-        return 0
+        return {}
 
-def save_state(offset):
+def save_state(state):
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"offset": int(offset)}, f)
+        json.dump({"files": state}, f)
     os.replace(tmp, STATE_FILE)
 
 def is_invalid_bounce(line: str) -> bool:
@@ -189,26 +192,24 @@ def is_invalid_bounce(line: str) -> bool:
             return True
     return False
 
-def main():
-    if not os.path.isfile(LOG):
-        sys.exit(0)
-
+def process_file(path: str, offset: int):
+    emails = []
     try:
-        size = os.path.getsize(LOG)
+        size = os.path.getsize(path)
     except OSError:
-        sys.exit(0)
+        return offset, emails
 
-    offset = load_state()
     if offset > size:
         offset = 0
 
     try:
-        with open(LOG, "rb") as fh:
+        with open(path, "rb") as fh:
             if offset:
                 try:
                     fh.seek(offset)
                 except Exception:
                     fh.seek(0)
+                    offset = 0
             for raw in fh:
                 line = raw.decode("utf-8", "ignore")
                 if not is_invalid_bounce(line):
@@ -219,12 +220,33 @@ def main():
                 addr = m.group(1).strip()
                 if not addr:
                     continue
-                print(addr)
+                emails.append(addr)
             new_off = fh.tell()
     except OSError:
-        sys.exit(0)
+        return offset, emails
 
-    save_state(new_off)
+    return new_off, emails
+
+def main():
+    state = load_state()
+    updated_state = {}
+    collected = []
+
+    for path in LOG_FILES:
+        if not os.path.isfile(path):
+            continue
+        file_state = state.get(path) if isinstance(state, dict) else {}
+        offset = int((file_state or {}).get("offset") or 0)
+        new_offset, emails = process_file(path, offset)
+        if emails:
+            collected.extend(emails)
+        updated_state[path] = {"offset": new_offset}
+
+    if updated_state:
+        save_state(updated_state)
+
+    for addr in collected:
+        print(addr)
 
 if __name__ == "__main__":
     main()
